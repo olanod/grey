@@ -8,8 +8,6 @@
 //! - 4 decode slots per cycle, 5 dispatch slots per cycle
 //! - Execution units: ALU:4, LOAD:4, STORE:4, MUL:1, DIV:1
 
-use crate::instruction::Opcode;
-
 // --- Data structures ---
 
 #[derive(Clone, Copy, Default)]

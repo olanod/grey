@@ -224,8 +224,8 @@ impl Elf {
             code_sections,
             ro_data,
             rw_data,
-            heap_pages: 4,
-            stack_size: 4096,
+            heap_pages: 16,
+            stack_size: 65536,
             entry_point,
             symbols,
         })
@@ -354,8 +354,8 @@ impl Elf {
             code_sections,
             ro_data,
             rw_data,
-            heap_pages: 4,
-            stack_size: 4096,
+            heap_pages: 16,
+            stack_size: 65536,
             entry_point,
             symbols,
         })

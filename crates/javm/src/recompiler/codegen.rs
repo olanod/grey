@@ -119,6 +119,7 @@ enum RegDef {
     ScaledAdd { base: usize, idx: usize, shift: u8 },
 }
 
+#[allow(dead_code)]
 /// PVM-to-x86-64 compiler.
 pub struct Compiler {
     pub asm: Assembler,
@@ -146,6 +147,7 @@ pub struct Compiler {
     reg_defs: [RegDef; 13],
 }
 
+#[allow(dead_code)]
 impl Compiler {
     pub fn new(
         basic_block_starts: Vec<bool>,

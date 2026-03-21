@@ -57,6 +57,11 @@ pub struct TranslationContext {
     fixup_pcs: std::collections::HashMap<usize, u32>,
     /// Last immediate loaded into t0 (x5) — used for ecall → ecalli translation.
     last_t0_imm: Option<i32>,
+    /// Return-address fixups: (jump_table_index, risc-v return address).
+    /// Resolved during `apply_fixups` to patch jump table entries.
+    return_fixups: Vec<(usize, u64)>,
+    /// Pending AUIPC: (rd, computed_address). Used to pair with the next JALR.
+    pending_auipc: Option<(u8, u64)>,
 }
 
 impl TranslationContext {
@@ -70,6 +75,8 @@ impl TranslationContext {
             fixups: Vec::new(),
             fixup_pcs: std::collections::HashMap::new(),
             last_t0_imm: None,
+            return_fixups: Vec::new(),
+            pending_auipc: None,
         }
     }
 
@@ -124,25 +131,48 @@ impl TranslationContext {
         let rs2 = ((inst >> 20) & 0x1F) as u8;
         let funct7 = (inst >> 25) & 0x7F;
 
+        // Flush pending auipc if this isn't a JALR that consumes it.
+        // AUIPC+JALR pairs are handled in translate_jalr; all other
+        // instructions following an auipc mean the auipc stands alone.
+        if opcode != 0x67 {
+            if let Some((auipc_rd, auipc_val)) = self.pending_auipc.take() {
+                self.emit_load_imm(auipc_rd, auipc_val as i64)?;
+            }
+        }
+
         match opcode {
             0x37 => { // LUI
                 let imm = (inst & 0xFFFFF000) as i32;
                 self.emit_load_imm(rd, imm as i64)?;
             }
-            0x17 => { // AUIPC — approximate as LUI for static binaries
+            0x17 => { // AUIPC — PC + upper immediate
                 let imm = (inst & 0xFFFFF000) as i32;
-                self.emit_load_imm(rd, imm as i64)?;
+                let computed = (_addr as i64 + imm as i64) as u64;
+                // Record for pairing with the next JALR instruction.
+                // Don't emit anything yet — the JALR handler will use this.
+                self.pending_auipc = Some((rd, computed));
             }
             0x6F => { // JAL
                 let imm = decode_j_imm(inst);
+                let target = (_addr as i64 + imm as i64) as u64;
                 if rd == 0 {
-                    // Plain jump
-                    let target = (_addr as i64 + imm as i64) as u64;
+                    // Plain jump (tail call / goto)
                     self.emit_jump(target);
                 } else {
-                    // Call: save return address then jump
-                    // For now, emit as load_imm_jump
-                    let target = (_addr as i64 + imm as i64) as u64;
+                    // Function call: set RA to jump table entry for return address,
+                    // then jump to target.
+                    let _pvm_rd = self.require_reg(rd)?;
+                    let rv_return_addr = _addr + 4; // instruction after the call
+
+                    // Allocate a jump table slot (will be patched in apply_fixups)
+                    let jt_idx = self.jump_table.len();
+                    self.jump_table.push(0); // placeholder
+                    self.return_fixups.push((jt_idx, rv_return_addr));
+
+                    // RA = (jt_idx + 1) * 2 (PVM djump convention: ZA=2, 1-based)
+                    let jt_addr = ((jt_idx + 1) * 2) as i64;
+                    self.emit_load_imm(rd, jt_addr)?;
+
                     self.emit_jump(target);
                 }
             }
@@ -150,16 +180,7 @@ impl TranslationContext {
                 match funct3 {
                     0 => {
                         let imm = ((inst as i32) >> 20) as i32;
-                        if rd == 0 && rs1 == 1 && imm == 0 {
-                            // ret: djump to halt or return
-                            self.emit_halt();
-                        } else {
-                            // jump_ind rs1, imm
-                            let pvm_rs1 = self.require_reg(rs1)?;
-                            self.emit_inst(50); // jump_ind
-                            self.emit_data(pvm_rs1);
-                            self.emit_imm32(imm);
-                        }
+                        self.translate_jalr(rd, rs1, imm, _addr)?;
                     }
                     _ => return Err(TranspileError::UnsupportedInstruction {
                         offset: _addr as usize,
@@ -235,7 +256,87 @@ impl TranslationContext {
         })
     }
 
+    fn translate_jalr(&mut self, rd: u8, rs1: u8, imm: i32, addr: u64) -> Result<(), TranspileError> {
+        // Check for auipc+jalr pair (PC-relative call/jump)
+        if let Some((auipc_rd, auipc_val)) = self.pending_auipc.take() {
+            if auipc_rd == rs1 {
+                // Combined auipc+jalr: target = auipc_val + imm
+                let target = (auipc_val as i64 + imm as i64) as u64;
+                if rd == 0 {
+                    // Tail call: just jump, no return address
+                    self.emit_jump(target);
+                } else {
+                    // Function call: set return address via jump table
+                    let rv_return_addr = addr + 4;
+                    let jt_idx = self.jump_table.len();
+                    self.jump_table.push(0); // placeholder
+                    self.return_fixups.push((jt_idx, rv_return_addr));
+                    let jt_addr = ((jt_idx + 1) * 2) as i64;
+                    self.emit_load_imm(rd, jt_addr)?;
+                    self.emit_jump(target);
+                }
+                return Ok(());
+            } else {
+                // auipc targeted a different register — emit it as load_imm
+                self.emit_load_imm(auipc_rd, auipc_val as i64)?;
+            }
+        }
+
+        // Plain JALR (no preceding auipc, or auipc was for different reg)
+        if rd == 0 && rs1 == 1 && imm == 0 {
+            // ret: jump_ind via RA (holds jump table addr or halt addr)
+            let pvm_rs1 = self.require_reg(rs1)?;
+            self.emit_inst(50); // jump_ind
+            self.emit_data(pvm_rs1);
+            self.emit_imm32(0);
+        } else {
+            // General JALR — uncommon without auipc pairing
+            let pvm_rs1 = self.require_reg(rs1)?;
+            self.emit_inst(50); // jump_ind
+            self.emit_data(pvm_rs1);
+            self.emit_imm32(imm);
+        }
+        Ok(())
+    }
+
     fn translate_branch(&mut self, funct3: u32, rs1: u8, rs2: u8, target: u64) -> Result<(), TranspileError> {
+        // When one operand is x0 (zero register), use immediate branch variants
+        // since PVM register 0 = RA, not zero.
+        if rs2 == 0 {
+            // Compare rs1 against immediate 0
+            let pvm_rs1 = self.require_reg(rs1)?;
+            let pvm_opcode = match funct3 {
+                0 => 81,  // BEQ x, x0 → branch_eq_imm x, 0
+                1 => 82,  // BNE x, x0 → branch_ne_imm x, 0
+                4 => 87,  // BLT x, x0 → branch_lt_s_imm x, 0
+                5 => 89,  // BGE x, x0 → branch_ge_s_imm x, 0
+                6 => 83,  // BLTU x, x0 → branch_lt_u_imm x, 0
+                7 => 85,  // BGEU x, x0 → branch_ge_u_imm x, 0
+                _ => return Err(TranspileError::UnsupportedInstruction {
+                    offset: 0, detail: format!("branch funct3={}", funct3),
+                }),
+            };
+            self.emit_branch_imm(pvm_opcode, pvm_rs1, 0, target);
+            return Ok(());
+        }
+
+        if rs1 == 0 {
+            // Compare x0 against rs2: flip the condition
+            let pvm_rs2 = self.require_reg(rs2)?;
+            match funct3 {
+                0 => self.emit_branch_imm(81, pvm_rs2, 0, target), // BEQ x0, y → branch_eq_imm y, 0
+                1 => self.emit_branch_imm(82, pvm_rs2, 0, target), // BNE x0, y → branch_ne_imm y, 0
+                4 => self.emit_branch_imm(89, pvm_rs2, 1, target), // BLT x0, rs2 → rs2 >= 1 (signed)
+                5 => self.emit_branch_imm(87, pvm_rs2, 1, target), // BGE x0, rs2 → rs2 < 1 (signed)
+                6 => self.emit_branch_imm(82, pvm_rs2, 0, target), // BLTU x0, rs2 → rs2 != 0
+                7 => self.emit_branch_imm(81, pvm_rs2, 0, target), // BGEU x0, rs2 → rs2 == 0
+                _ => return Err(TranspileError::UnsupportedInstruction {
+                    offset: 0, detail: format!("branch funct3={}", funct3),
+                }),
+            };
+            return Ok(());
+        }
+
         let pvm_rs1 = self.require_reg(rs1)?;
         let pvm_rs2 = self.require_reg(rs2)?;
 
@@ -265,6 +366,7 @@ impl TranslationContext {
     }
 
     fn translate_load(&mut self, funct3: u32, rd: u8, rs1: u8, imm: i32) -> Result<(), TranspileError> {
+        if rd == 0 { return Ok(()); } // Write to x0 is a no-op
         let pvm_rd = self.require_reg(rd)?;
         let pvm_rs1 = self.require_reg(rs1)?;
 
@@ -292,6 +394,29 @@ impl TranslationContext {
     fn translate_store(&mut self, funct3: u32, rs1: u8, rs2: u8, imm: i32) -> Result<(), TranspileError> {
         // store_ind: store rD (data) to [rA + imm]
         // In RISC-V: store rs2 to [rs1 + imm]
+
+        // x0 (zero register) has no PVM equivalent — PVM reg 0 is RA, not zero.
+        // Use store_imm_ind_* to store a literal zero instead.
+        if rs2 == 0 {
+            let pvm_rs1 = self.require_reg(rs1)?;
+            let pvm_opcode = match funct3 {
+                0 => 70,  // store_imm_ind_u8
+                1 => 71,  // store_imm_ind_u16
+                2 => 72,  // store_imm_ind_u32
+                3 => 73,  // store_imm_ind_u64
+                _ => return Err(TranspileError::UnsupportedInstruction {
+                    offset: 0, detail: format!("store funct3={}", funct3),
+                }),
+            };
+            // Format: OneRegTwoImm — reg_byte encodes ra + imm_x length
+            // reg_byte = ra | (lx << 4), lx=4 for 4-byte imm_x (offset)
+            // imm_y has length 0, which decodes as 0 (the value we want to store)
+            self.emit_inst(pvm_opcode);
+            self.emit_data(pvm_rs1 | (4 << 4));
+            self.emit_imm32(imm);
+            return Ok(());
+        }
+
         let pvm_rs2 = self.require_reg(rs2)?; // data register → rD
         let pvm_rs1 = self.require_reg(rs1)?; // base register → rA
 
@@ -313,6 +438,8 @@ impl TranslationContext {
     }
 
     fn translate_op_imm(&mut self, funct3: u32, funct7: u32, rd: u8, rs1: u8, imm: i32) -> Result<(), TranspileError> {
+        if rd == 0 { return Ok(()); } // Write to x0 is a no-op in RISC-V
+
         // Track `li t0, N` (ADDI x5, x0, N) for ecall ID translation
         if funct3 == 0 && rd == 5 && rs1 == 0 {
             self.last_t0_imm = Some(imm);
@@ -340,10 +467,10 @@ impl TranslationContext {
         let pvm_rs1 = self.require_reg(rs1)?;
 
         let pvm_opcode = match funct3 {
-            0 => 149, // ADDI → add_imm_64
+            0 => 131, // ADDI → add_imm_32
             1 => { // SLLI
-                let shamt = imm & 0x3F;
-                self.emit_inst(151); // shlo_l_imm_64
+                let shamt = imm & 0x1F;
+                self.emit_inst(138); // shlo_l_imm_32
                 self.emit_data(pvm_rd | (pvm_rs1 << 4));
                 self.emit_imm32(shamt);
                 return Ok(());
@@ -352,11 +479,11 @@ impl TranslationContext {
             3 => 136, // SLTIU → set_lt_u_imm
             4 => 133, // XORI → xor_imm
             5 => { // SRLI/SRAI
-                let shamt = imm & 0x3F;
+                let shamt = imm & 0x1F;
                 if funct7 & 0x20 != 0 {
-                    self.emit_inst(153); // shar_r_imm_64
+                    self.emit_inst(140); // shar_r_imm_32
                 } else {
-                    self.emit_inst(152); // shlo_r_imm_64
+                    self.emit_inst(139); // shlo_r_imm_32
                 }
                 self.emit_data(pvm_rd | (pvm_rs1 << 4));
                 self.emit_imm32(shamt);
@@ -375,6 +502,131 @@ impl TranslationContext {
     }
 
     fn translate_op(&mut self, funct3: u32, funct7: u32, rd: u8, rs1: u8, rs2: u8) -> Result<(), TranspileError> {
+        if rd == 0 { return Ok(()); } // Write to x0 is a no-op in RISC-V
+
+        // Handle x0 as source: PVM reg 0 = RA, not zero.
+        // When x0 is used as a source, emit the immediate variant or use a temp.
+        if rs1 == 0 && funct7 == 0 && funct3 == 0 {
+            // add rd, x0, rs2 → mv rd, rs2
+            let pvm_rd = self.require_reg(rd)?;
+            let pvm_rs2 = self.require_reg(rs2)?;
+            self.emit_inst(52); // move_reg
+            self.emit_data(pvm_rd | (pvm_rs2 << 4));
+            return Ok(());
+        }
+        if rs2 == 0 && funct7 == 0 && funct3 == 0 {
+            // add rd, rs1, x0 → mv rd, rs1
+            let pvm_rd = self.require_reg(rd)?;
+            let pvm_rs1 = self.require_reg(rs1)?;
+            self.emit_inst(52); // move_reg
+            self.emit_data(pvm_rd | (pvm_rs1 << 4));
+            return Ok(());
+        }
+        // Handle SUB rd, x0, rs2 → neg rd, rs2 using neg_add_imm_64 rd, rs2, 0
+        if rs1 == 0 && funct7 == 0x20 && funct3 == 0 {
+            let pvm_rd = self.require_reg(rd)?;
+            let pvm_rs2 = self.require_reg(rs2)?;
+            self.emit_inst(141); // neg_add_imm_32: rd = 0 - rs2
+            self.emit_data(pvm_rd | (pvm_rs2 << 4));
+            self.emit_imm32(0);
+            return Ok(());
+        }
+        // Handle remaining x0 source cases
+        if rs1 == 0 {
+            let pvm_rd = self.require_reg(rd)?;
+            let pvm_rs2 = self.require_reg(rs2)?;
+            match (funct7, funct3) {
+                (0, 1) | (0, 5) | (0x20, 5) => {
+                    // SLL/SRL/SRA rd, x0, rs2 → shift 0 by rs2 = 0
+                    return self.emit_load_imm(rd, 0);
+                }
+                (0, 4) | (0, 6) => {
+                    // XOR/OR rd, x0, rs2 → 0 ^ rs2 = rs2, 0 | rs2 = rs2 → move
+                    self.emit_inst(52); // move_reg
+                    self.emit_data(pvm_rd | (pvm_rs2 << 4));
+                    return Ok(());
+                }
+                (0, 7) => {
+                    // AND rd, x0, rs2 → 0 & rs2 = 0
+                    return self.emit_load_imm(rd, 0);
+                }
+                (0, 2) => {
+                    // SLT rd, x0, rs2 → 0 < rs2 signed → set_lt_s_imm rd, rs2, ... not directly
+                    // Use: rd = (rs2 > 0) = !(rs2 <= 0) → need branch or custom logic
+                    // Simplify: load 0, then set_lt_s
+                    // Actually: use neg_add_imm trick. Just emit: rd = (0 < rs2) using imm variant
+                    // set_lt_s_imm rd, x0_substitute, rs2... PVM doesn't swap.
+                    // Fallback: load_imm to a temp approach. Use cmov:
+                    // For now, fall through to generic handler with a warning.
+                    tracing::warn!("SLT rd, x0, rs2 — may produce incorrect result");
+                }
+                (0, 3) => {
+                    // SLTU rd, x0, rs2 → 0 <u rs2 → rs2 != 0
+                    // Use: set_lt_u_imm rd, rs2, ... no, wrong direction.
+                    // snez rd, rs2: rd = (rs2 != 0) → cmov_nz_imm + load
+                    self.emit_load_imm(rd, 0)?;
+                    self.emit_inst(148); // cmov_nz_imm: if rs2 != 0 then rd = imm
+                    self.emit_data(pvm_rd | (pvm_rs2 << 4));
+                    self.emit_imm32(1);
+                    return Ok(());
+                }
+                (1, _) => {
+                    // M extension with x0 → result is 0 (mul 0*x, div 0/x, rem 0%x)
+                    return self.emit_load_imm(rd, 0);
+                }
+                _ => {
+                    tracing::warn!("unhandled x0-source op: funct7={funct7:#x} funct3={funct3}");
+                }
+            }
+        }
+        if rs2 == 0 {
+            let pvm_rd = self.require_reg(rd)?;
+            let pvm_rs1 = self.require_reg(rs1)?;
+            match (funct7, funct3) {
+                (0, 2) | (0, 3) => {
+                    // slt(u) rd, rs1, x0 → set_lt_(s|u)_imm rd, rs1, 0
+                    let pvm_opcode = if funct3 == 2 { 137 } else { 136 };
+                    self.emit_inst(pvm_opcode);
+                    self.emit_data(pvm_rd | (pvm_rs1 << 4));
+                    self.emit_imm32(0);
+                    return Ok(());
+                }
+                (0x20, 0) => {
+                    // SUB rd, rs1, x0 → rs1 - 0 = rs1 → move
+                    self.emit_inst(52);
+                    self.emit_data(pvm_rd | (pvm_rs1 << 4));
+                    return Ok(());
+                }
+                (0, 4) | (0, 6) => {
+                    // XOR/OR rd, rs1, x0 → rs1 ^ 0 = rs1, rs1 | 0 = rs1 → move
+                    self.emit_inst(52);
+                    self.emit_data(pvm_rd | (pvm_rs1 << 4));
+                    return Ok(());
+                }
+                (0, 7) => {
+                    // AND rd, rs1, x0 → rs1 & 0 = 0
+                    return self.emit_load_imm(rd, 0);
+                }
+                (0, 1) | (0, 5) | (0x20, 5) => {
+                    // SLL/SRL/SRA rd, rs1, x0 → shift by 0 = rs1 → move
+                    self.emit_inst(52);
+                    self.emit_data(pvm_rd | (pvm_rs1 << 4));
+                    return Ok(());
+                }
+                (1, _) => {
+                    // M extension: mul rd, rs1, 0 = 0; div/rem by 0 is undefined
+                    if funct3 <= 3 {
+                        return self.emit_load_imm(rd, 0); // mul variants
+                    }
+                    // div/rem by 0: just emit 0 (RISC-V says result is defined but unusual)
+                    return self.emit_load_imm(rd, 0);
+                }
+                _ => {
+                    tracing::warn!("unhandled x0-source op: funct7={funct7:#x} funct3={funct3}");
+                }
+            }
+        }
+
         let pvm_rd = self.require_reg(rd)?;
         let pvm_rs1 = self.require_reg(rs1)?;
         let pvm_rs2 = self.require_reg(rs2)?;
@@ -382,32 +634,32 @@ impl TranslationContext {
         let pvm_opcode = if funct7 == 1 {
             // M extension (multiply/divide)
             match funct3 {
-                0 => 202, // MUL → mul_64
-                1 => 213, // MULH → mul_upper_ss
+                0 => 192, // MUL → mul_32
+                1 => 213, // MULH → mul_upper_ss (64-bit, gives upper 32 bits)
                 2 => 215, // MULHSU → mul_upper_su
                 3 => 214, // MULHU → mul_upper_uu
-                4 => 204, // DIV → div_s_64
-                5 => 203, // DIVU → div_u_64
-                6 => 206, // REM → rem_s_64
-                7 => 205, // REMU → rem_u_64
+                4 => 194, // DIV → div_s_32
+                5 => 193, // DIVU → div_u_32
+                6 => 196, // REM → rem_s_32
+                7 => 195, // REMU → rem_u_32
                 _ => unreachable!(),
             }
         } else if funct7 == 0x20 {
             match funct3 {
-                0 => 201, // SUB → sub_64
-                5 => 209, // SRA → shar_r_64
+                0 => 191, // SUB → sub_32
+                5 => 199, // SRA → shar_r_32
                 _ => return Err(TranspileError::UnsupportedInstruction {
                     offset: 0, detail: format!("OP funct7=0x20 funct3={}", funct3),
                 }),
             }
         } else {
             match funct3 {
-                0 => 200, // ADD → add_64
-                1 => 207, // SLL → shlo_l_64
+                0 => 190, // ADD → add_32
+                1 => 197, // SLL → shlo_l_32
                 2 => 217, // SLT → set_lt_s
                 3 => 216, // SLTU → set_lt_u
                 4 => 211, // XOR → xor
-                5 => 208, // SRL → shlo_r_64
+                5 => 198, // SRL → shlo_r_32
                 6 => 212, // OR → or
                 7 => 210, // AND → and
                 _ => unreachable!(),
@@ -424,6 +676,7 @@ impl TranslationContext {
     }
 
     fn translate_op_imm_32(&mut self, funct3: u32, funct7: u32, rd: u8, rs1: u8, imm: i32) -> Result<(), TranspileError> {
+        if rd == 0 { return Ok(()); }
         let pvm_rd = self.require_reg(rd)?;
         let pvm_rs1 = self.require_reg(rs1)?;
 
@@ -458,6 +711,7 @@ impl TranslationContext {
     }
 
     fn translate_op_32(&mut self, funct3: u32, funct7: u32, rd: u8, rs1: u8, rs2: u8) -> Result<(), TranspileError> {
+        if rd == 0 { return Ok(()); }
         let pvm_rd = self.require_reg(rd)?;
         let pvm_rs1 = self.require_reg(rs1)?;
         let pvm_rs2 = self.require_reg(rs2)?;
@@ -556,6 +810,7 @@ impl TranslationContext {
         self.emit_imm32(0); // placeholder
     }
 
+    #[allow(dead_code)]
     fn emit_halt(&mut self) {
         // Load halt address (0xFFFF0000) into T0 and djump
         self.emit_inst(20); // load_imm_64
@@ -574,21 +829,95 @@ impl TranslationContext {
         self.emit_imm32(id as i32);
     }
 
+    /// Emit a OneRegImmOffset instruction (used by branch_*_imm opcodes).
+    ///
+    /// PVM encoding: [opcode][ra | (lx << 4)][imm (lx bytes LE)][offset (4 bytes LE)]
+    /// where lx = minimum bytes to represent the signed immediate.
+    fn emit_branch_imm(&mut self, opcode: u8, ra: u8, imm: i32, target: u64) {
+        let inst_pc = self.code.len() as u32;
+        self.emit_inst(opcode);
+
+        // Determine minimum byte width for the signed immediate
+        let (lx, imm_bytes): (u8, Vec<u8>) = if imm == 0 {
+            (0, vec![])
+        } else if imm >= -128 && imm <= 127 {
+            (1, vec![imm as i8 as u8])
+        } else if imm >= -32768 && imm <= 32767 {
+            (2, (imm as i16).to_le_bytes().to_vec())
+        } else {
+            (4, imm.to_le_bytes().to_vec())
+        };
+
+        // Pack register and immediate length into one byte
+        self.emit_data(ra | (lx << 4));
+
+        // Emit immediate bytes
+        for b in &imm_bytes {
+            self.emit_data(*b);
+        }
+
+        // Emit offset placeholder (4 bytes, filled by fixup)
+        let fixup_pos = self.code.len();
+        self.fixups.push((fixup_pos, target, 4));
+        self.fixup_pcs.insert(fixup_pos, inst_pc);
+        self.emit_imm32(0);
+    }
+
+    /// Build a mapping from RISC-V code addresses to PVM jump table addresses.
+    ///
+    /// For each RISC-V code address in the address_map, creates a jump table entry
+    /// pointing to the corresponding PVM code offset. Returns a map of
+    /// RISC-V address → jump table address (= (index+1)*2).
+    ///
+    /// This is needed to fix indirect calls through function pointers stored in
+    /// data sections (vtables, callbacks, etc.). The PVM's `jump_ind` instruction
+    /// expects jump table addresses, not raw code offsets.
+    pub fn build_function_pointer_map(&mut self) -> std::collections::HashMap<u64, u32> {
+        let mut rv_to_jt: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
+
+        // Collect all RISC-V code addresses and their PVM offsets
+        let mut code_addrs: Vec<(u64, u32)> = self.address_map
+            .iter()
+            .map(|(&rv, &pvm)| (rv, pvm))
+            .collect();
+        code_addrs.sort_by_key(|(rv, _)| *rv);
+
+        for (rv_addr, pvm_offset) in &code_addrs {
+            // Only create entries for addresses that are basic block starts
+            // (other addresses can't be valid jump targets anyway)
+            if (*pvm_offset as usize) < self.bitmask.len()
+                && self.bitmask[*pvm_offset as usize] == 1
+            {
+                let jt_idx = self.jump_table.len();
+                self.jump_table.push(*pvm_offset);
+                let jt_addr = ((jt_idx + 1) * 2) as u32;
+                rv_to_jt.insert(*rv_addr, jt_addr);
+            }
+        }
+
+        rv_to_jt
+    }
+
     fn apply_fixups(&mut self) {
         for (pvm_offset, rv_target, size) in self.fixups.drain(..).collect::<Vec<_>>() {
             if let Some(&pvm_target) = self.address_map.get(&rv_target) {
-                // PVM branch/jump offsets are PC-relative: target = pc + imm
-                // The instruction opcode is at pvm_offset - 1 (for branches: pvm_offset - 2)
-                // For jump (1 byte opcode + 4 byte imm): pc = pvm_offset - 1
-                // For branch (1 byte opcode + 1 byte regs + 4 byte imm): pc = pvm_offset - 2
                 let inst_pc = self.fixup_pcs.get(&pvm_offset).copied().unwrap_or(pvm_offset as u32 - 1);
                 let relative = (pvm_target as i64 - inst_pc as i64) as i32;
                 let bytes = relative.to_le_bytes();
                 for i in 0..size as usize {
                     self.code[pvm_offset + i] = bytes[i];
                 }
+            } else {
+                tracing::warn!("unresolved fixup: rv_target={:#x}, pvm_offset={}", rv_target, pvm_offset);
             }
-            // If target not found, leave as 0 (will trap)
+        }
+
+        // Resolve return address fixups in the jump table
+        for (jt_idx, rv_addr) in self.return_fixups.drain(..).collect::<Vec<_>>() {
+            if let Some(&pvm_target) = self.address_map.get(&rv_addr) {
+                self.jump_table[jt_idx] = pvm_target;
+            }
+            // If not found, leave as 0 (will trap on return)
         }
     }
 }

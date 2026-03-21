@@ -1681,29 +1681,46 @@ pub fn compute_basic_block_starts(code: &[u8], bitmask: &[u8]) -> Vec<bool> {
         }
     }
 
-    // For each terminator instruction, the next instruction starts a new block
+    let skip_at = |i: usize| -> usize {
+        for j in 0..25 {
+            let idx = i + 1 + j;
+            let bit = if idx < bitmask.len() { bitmask[idx] } else { 1 };
+            if bit == 1 {
+                return j;
+            }
+        }
+        24
+    };
+
+    // For each terminator instruction, the next instruction starts a new block.
+    // Also mark branch/jump targets as basic block starts.
     for i in 0..len {
         if i < bitmask.len() && bitmask[i] == 1 {
             if let Some(op) = Opcode::from_byte(code[i]) {
                 if op.is_terminator() {
-                    // Compute skip for this instruction
-                    let skip = {
-                        let mut s = 0;
-                        for j in 0..25 {
-                            let idx = i + 1 + j;
-                            let bit = if idx < bitmask.len() { bitmask[idx] } else { 1 };
-                            if bit == 1 {
-                                s = j;
-                                break;
-                            }
-                        }
-                        s
-                    };
+                    let skip = skip_at(i);
                     let next = i + 1 + skip;
+                    // Mark fallthrough as basic block start
                     if next < len && next < bitmask.len() && bitmask[next] == 1 {
-                        if let Some(next_op) = Opcode::from_byte(code[next]) {
-                            let _ = next_op; // valid opcode
+                        if Opcode::from_byte(code[next]).is_some() {
                             starts[next] = true;
+                        }
+                    }
+
+                    // Mark branch/jump targets as basic block starts
+                    let category = op.category();
+                    let args = args::decode_args(code, i, skip, category);
+                    let target = match args {
+                        args::Args::Offset { offset } => Some(offset as usize),                  // Jump
+                        args::Args::TwoRegOffset { offset, .. } => Some(offset as usize),        // BranchEq/Ne/LtU/...
+                        args::Args::RegImmOffset { offset, .. } => Some(offset as usize),        // BranchEqImm/...
+                        _ => None,
+                    };
+                    if let Some(t) = target {
+                        if t < len && t < bitmask.len() && bitmask[t] == 1 {
+                            if Opcode::from_byte(code[t]).is_some() {
+                                starts[t] = true;
+                            }
                         }
                     }
                 }

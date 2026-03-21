@@ -1,0 +1,187 @@
+Grey PVM: RV32 Transpiler & VM Bug Report
+==========================================
+
+Found while running non-trivial RV32E programs (a counter skill with
+allocator, serde, branching logic) through grey-transpiler + javm.
+
+Grey's existing test suite only exercises minimal programs (halt,
+single host_call) so these bugs are latent — they surface with any
+real-world compiler output.
+
+Repo: github.com/olanod/grey
+Affected crates: grey-transpiler, javm
+
+
+Bug 1: 64-bit opcodes emitted for RV32 targets
+------------------------------------------------
+Severity: high — corrupts computation silently
+
+TranslationContext stores `is_64bit: bool` but the field is NEVER READ
+during instruction translation. All arithmetic and shift instructions
+unconditionally emit 64-bit PVM opcodes (Add64, Sub64, ShloL64, etc.)
+regardless of the source architecture.
+
+For RV32 programs, this means registers carry garbage in the upper 32
+bits. Operations like `srli` on a 64-bit value with junk upper bits
+produce wrong results. In our case this caused an allocator to request
+33 million pages instead of 1.
+
+Fix: In translate_op_imm() and translate_op(), select opcodes based on
+self.is_64bit:
+
+    if self.is_64bit { AddImm64 (149) } else { AddImm32 (131) }
+    if self.is_64bit { Add64 (200) }    else { Add32 (190) }
+    ... etc for Sub, Mul, Div, Rem, ShloL, ShloR, SharR
+
+The 32-bit PVM opcodes sign-extend results to 64 bits, matching RV32
+semantics exactly.
+
+Affected functions:
+  - riscv.rs: translate_op_imm()  — AddImm, ShloLImm, ShloRImm, SharRImm
+  - riscv.rs: translate_op()      — Add, Sub, Mul, Div*, Rem*, ShloL, ShloR, SharR
+
+
+Bug 2: Branch targets not marked as basic block starts
+-------------------------------------------------------
+Severity: high — causes panic at runtime
+
+compute_basic_block_starts() in javm marks the instruction AFTER a
+branch as a basic block start (fallthrough edge) but does NOT mark the
+branch TARGET as a basic block start.
+
+When the VM pre-decodes instructions it builds a jump table keyed by
+basic block starts. Any branch to an address not in this table panics
+with "unresolved branch target."
+
+This affects any forward branch where the target is not also a
+fallthrough from another branch — common in if/else chains, match
+arms, and loop exits.
+
+Fix: After identifying a branch/jump instruction, decode its arguments
+to extract the target offset and mark it as a basic block start:
+
+    // In compute_basic_block_starts(), after detecting a branch opcode:
+    let args = args::decode_args(code, i, skip, category);
+    let target = match args {
+        Args::Offset { offset } => Some(offset as usize),
+        Args::TwoRegOffset { offset, .. } => Some(offset as usize),
+        Args::RegImmOffset { offset, .. } => Some(offset as usize),
+        _ => None,
+    };
+    if let Some(t) = target {
+        if t < len && bitmask[t] == 1 {  // valid instruction boundary
+            starts[t] = true;
+        }
+    }
+
+Affected file: javm/src/vm.rs: compute_basic_block_starts()
+
+
+Bug 3: Writes to RISC-V x0 not suppressed
+-------------------------------------------
+Severity: medium — corrupts return address register
+
+RISC-V x0 is hardwired to zero. Writes to it are no-ops by spec.
+The transpiler maps x0 to PVM register 0, which is the return address
+register (RA). Any RV instruction with rd=x0 (used by compilers as a
+discard/NOP pattern) overwrites RA, corrupting the call stack.
+
+Fix: Add an early return at the top of translate_op_imm(),
+translate_op(), translate_load(), translate_op_imm_32(), and
+translate_op_32():
+
+    let rd = ...;
+    if rd == 0 { return Ok(()); }
+
+Affected file: riscv.rs — five translate_* functions
+
+
+Bug 4 (minor): x0 as source operand reads RA instead of zero
+--------------------------------------------------------------
+Severity: low-medium — produces wrong values
+
+When x0 appears as rs1 or rs2 in arithmetic instructions, the
+transpiler reads PVM reg 0 (RA) instead of the constant 0. Compilers
+emit patterns like `sub rd, x0, rs2` (negate) or `or rd, x0, rs2`
+(move) that rely on x0 being zero.
+
+Fix: In translate_op(), check rs1==0 and rs2==0 and emit appropriate
+specialized instructions:
+
+    SUB rd, x0, rs2  → NegAddImm32 rd, rs2, 0
+    XOR/OR rd, x0, rs  → Move rd, rs  (or vice versa)
+    AND rd, x0, rs   → LoadImm rd, 0
+    SLL/SRL rd, x0, rs → LoadImm rd, 0
+    SLL/SRL rd, rs, x0 → Move rd, rs
+
+Similarly for branch instructions comparing against x0: emit
+one-register-immediate branch forms instead of two-register forms.
+
+
+Bug 5: x0 as source in store instructions writes RA to memory
+---------------------------------------------------------------
+Severity: high — silently corrupts memory
+
+When a RISC-V store instruction uses x0 as the source register (rs2),
+e.g. `sw x0, offset(sp)`, the intent is to store zero to memory.
+The transpiler calls `require_reg(0)` which returns PVM register 0
+(RA), so the store writes the return address value instead of zero.
+
+This is distinct from Bug 4 (arithmetic): stores write corrupted data
+to memory where zero-initialization is expected. Common patterns
+affected:
+
+  - Struct field zeroing: `sw x0, 0(sp)` in stack frame setup
+  - rkyv serialization: `MaybeUninit` buffers zeroed with x0 stores
+  - Allocator metadata: zero-initialized headers/footers
+
+Symptom: serialized output contains RA-derived values (e.g. 0x10)
+wherever zeros should appear. Output size and content varies between
+builds because RA changes with code layout.
+
+Fix: In translate_store(), when rs2==0, emit `store_imm_ind_*`
+instructions (opcodes 70-73) which store an immediate value directly
+to memory. Using imm_y length 0 encodes the value as 0:
+
+    if rs2 == 0 {
+        let pvm_rs1 = self.require_reg(rs1)?;
+        let pvm_opcode = match funct3 {
+            0 => 70,  // store_imm_ind_u8
+            1 => 71,  // store_imm_ind_u16
+            2 => 72,  // store_imm_ind_u32
+            3 => 73,  // store_imm_ind_u64
+            _ => unreachable!(),
+        };
+        // OneRegTwoImm: reg_byte = ra | (lx<<4), lx=4 for 4-byte offset
+        // imm_y omitted (length 0) → value = 0
+        self.emit_inst(pvm_opcode);
+        self.emit_data(pvm_rs1 | (4 << 4));
+        self.emit_imm32(imm);
+        return Ok(());
+    }
+
+Affected file: riscv.rs: translate_store()
+
+
+NOT upstream bugs (our additions)
+==================================
+
+- emit_branch_imm() helper with OneRegImmOffset encoding: new code we
+  wrote to emit immediate-form branches for x0 comparisons. Upstream
+  only uses two-register branch forms.
+
+- Comprehensive x0-source matrix in translate_op(): extension of bug 4
+  fix covering all ALU ops. Upstream could take a different approach
+  (e.g., a virtual zero register).
+
+
+Reproduction
+=============
+
+Any non-trivial no_std RV32E/RV32IM binary will trigger bugs 1-3.
+Minimal repro: compile a program that uses an allocator (triggers
+arithmetic with upper-bit sensitivity) and has if/else branches
+(triggers basic block target resolution).
+
+Grey's existing tests pass because they only test halt and a single
+ecall — no branches, no arithmetic chains, no memory allocation.

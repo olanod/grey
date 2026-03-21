@@ -54,19 +54,76 @@ pub fn transpile_elf(elf_data: &[u8]) -> Result<Vec<u8>, TranspileError> {
     let elf = elf::Elf::parse(elf_data)?;
     let mut ctx = riscv::TranslationContext::new(elf.is_64bit);
 
+    // Reserve 5 bytes for dispatch header (jump to entry point).
+    // The ELF entry point may not be at the start of .text, so we
+    // emit a jump from pc=0 to the translated entry point.
+    let header_size = 5u32;
+    for _ in 0..header_size {
+        ctx.code.push(0);
+        ctx.bitmask.push(0);
+    }
+    ctx.bitmask[0] = 1; // jump at byte 0 is an instruction start
+
     for section in &elf.code_sections {
         ctx.translate_section(&section.data, section.address)?;
     }
 
+    // Resolve entry point to PVM offset
+    let entry_pvm = ctx.address_map.get(&elf.entry_point)
+        .copied()
+        .ok_or_else(|| TranspileError::InvalidSection(
+            format!("entry point at {:#x} not in translated code", elf.entry_point)
+        ))?;
+
+    // Patch dispatch header: jump to entry point at byte 0
+    ctx.code[0] = 40; // jump opcode
+    let entry_rel = entry_pvm as i32; // pc=0, so relative offset = absolute
+    ctx.code[1..5].copy_from_slice(&entry_rel.to_le_bytes());
+
+    // Build function pointer map and patch data sections.
+    // RISC-V binaries store function pointers in .rodata (vtables) and .data.
+    // These contain RISC-V addresses that must be converted to PVM jump table
+    // addresses for `jump_ind` to work correctly.
+    let fn_map = ctx.build_function_pointer_map();
+    let mut ro_data = elf.ro_data;
+    let mut rw_data = elf.rw_data;
+    let patched = patch_function_pointers(&mut ro_data, &fn_map)
+        + patch_function_pointers(&mut rw_data, &fn_map);
+    if patched > 0 {
+        tracing::debug!("patched {} function pointers in data sections", patched);
+    }
+
     Ok(emitter::build_standard_program(
-        &elf.ro_data,
-        &elf.rw_data,
+        &ro_data,
+        &rw_data,
         elf.heap_pages,
         elf.stack_size,
         &ctx.code,
         &ctx.bitmask,
         &ctx.jump_table,
     ))
+}
+
+/// Scan a data section for u32 values matching RISC-V code addresses
+/// and replace them with PVM jump table addresses.
+fn patch_function_pointers(
+    data: &mut [u8],
+    fn_map: &std::collections::HashMap<u64, u32>,
+) -> usize {
+    let mut count = 0;
+    // Scan at 4-byte aligned offsets (function pointers are always aligned)
+    let mut offset = 0;
+    while offset + 4 <= data.len() {
+        let val = u32::from_le_bytes([
+            data[offset], data[offset + 1], data[offset + 2], data[offset + 3],
+        ]);
+        if let Some(&jt_addr) = fn_map.get(&(val as u64)) {
+            data[offset..offset + 4].copy_from_slice(&jt_addr.to_le_bytes());
+            count += 1;
+        }
+        offset += 4;
+    }
+    count
 }
 
 /// Transpile a RISC-V ELF binary into a JAM service PVM blob.

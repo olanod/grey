@@ -461,6 +461,7 @@ extern "sysv64" fn sbrk_helper(ctx: *mut JitContext, size: u64) -> u64 {
     old_top as u64
 }
 
+#[allow(dead_code)]
 /// Recompiled PVM instance.
 pub struct RecompiledPvm {
     /// Native code buffer.

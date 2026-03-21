@@ -8,6 +8,68 @@ use crate::memory::{Memory, PageAccess};
 use crate::vm::Pvm;
 use crate::{Gas, PVM_PAGE_SIZE};
 
+/// Parsed standard program blob components.
+pub struct ParsedProgram {
+    pub ro_data: Vec<u8>,
+    pub rw_data: Vec<u8>,
+    pub heap_pages: u16,
+    pub stack_size: u32,
+    pub code: Vec<u8>,
+    pub bitmask: Vec<u8>,
+    pub jump_table: Vec<u32>,
+}
+
+/// Parse a standard program blob into its components without creating a PVM.
+///
+/// This allows custom memory layout initialization.
+pub fn parse_standard_program(program_blob: &[u8]) -> Option<ParsedProgram> {
+    let blob = skip_metadata(program_blob);
+
+    if blob.len() < 15 {
+        return None;
+    }
+
+    let mut offset = 0;
+
+    let ro_size = read_le_u24(blob, &mut offset)? as u32;
+    let rw_size = read_le_u24(blob, &mut offset)? as u32;
+    let heap_pages = read_le_u16(blob, &mut offset)?;
+    let stack_size = read_le_u24(blob, &mut offset)? as u32;
+
+    if offset + ro_size as usize > blob.len() {
+        return None;
+    }
+    let ro_data = blob[offset..offset + ro_size as usize].to_vec();
+    offset += ro_size as usize;
+
+    if offset + rw_size as usize > blob.len() {
+        return None;
+    }
+    let rw_data = blob[offset..offset + rw_size as usize].to_vec();
+    offset += rw_size as usize;
+
+    let code_len = read_le_u32(blob, &mut offset)? as usize;
+    if offset + code_len > blob.len() {
+        return None;
+    }
+    let program_data = &blob[offset..offset + code_len];
+    let (code, bitmask, jump_table) = deblob(program_data)?;
+
+    if !validate_basic_blocks(&code, &bitmask, &jump_table) {
+        return None;
+    }
+
+    Some(ParsedProgram {
+        ro_data,
+        rw_data,
+        heap_pages,
+        stack_size,
+        code,
+        bitmask,
+        jump_table,
+    })
+}
+
 /// Parse a program blob into (code, bitmask, jump_table) (eq A.2).
 ///
 /// deblob(p) = (c, k, j) where:
@@ -145,14 +207,15 @@ pub fn initialize_program(program_blob: &[u8], arguments: &[u8], gas: Gas) -> Op
 
     // Registers (JAR v0.8.0 linear)
     let mut registers = [0u64; 13];
-    registers[0] = s as u64;                  // φ[0]: SP (top of stack)
-    registers[1] = s as u64;                  // φ[1]: stack top
+    let halt_addr: u64 = (1u64 << 32) - (1u64 << 16); // 0xFFFF0000
+    registers[0] = halt_addr;                 // φ[0]: RA (halt address for top-level return)
+    registers[1] = s as u64;                  // φ[1]: SP (top of stack)
     registers[7] = arg_start as u64;          // φ[7]: argument base
     registers[8] = arguments.len() as u64;    // φ[8]: argument length
 
     tracing::info!(
-        "PVM init (linear): stack=[0,{:#x}), args={:#x}+{}, ro={:#x}+{}, rw={:#x}+{}, heap={:#x}..{:#x}, SP={:#x}",
-        s, arg_start, arguments.len(), ro_start, ro_size, rw_start, rw_size, heap_start, heap_end, registers[0]
+        "PVM init (linear): stack=[0,{:#x}), args={:#x}+{}, ro={:#x}+{}, rw={:#x}+{}, heap={:#x}..{:#x}, SP={:#x}, RA={:#x}",
+        s, arg_start, arguments.len(), ro_start, ro_size, rw_start, rw_size, heap_start, heap_end, registers[1], registers[0]
     );
 
     let mut pvm = Pvm::new(code, bitmask, jump_table, registers, memory, gas);
@@ -248,26 +311,6 @@ fn map_region(memory: &mut Memory, base: u32, size: u32, access: PageAccess) {
     let num_pages = (size + PVM_PAGE_SIZE - 1) / PVM_PAGE_SIZE;
     for i in 0..num_pages {
         memory.map_page(start_page + i, access);
-    }
-}
-
-/// Map a memory region and copy data into it.
-fn map_region_with_data(memory: &mut Memory, base: u32, data: &[u8], size: u32, access: PageAccess) {
-    if size == 0 {
-        return;
-    }
-    let start_page = base / PVM_PAGE_SIZE;
-    let num_pages = (size + PVM_PAGE_SIZE - 1) / PVM_PAGE_SIZE;
-    let page_size = PVM_PAGE_SIZE as usize;
-
-    for i in 0..num_pages {
-        let data_offset = i as usize * page_size;
-        if data_offset < data.len() {
-            let end = (data_offset + page_size).min(data.len());
-            memory.map_page_with_data(start_page + i, access, &data[data_offset..end]);
-        } else {
-            memory.map_page(start_page + i, access);
-        }
     }
 }
 
